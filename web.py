@@ -4,6 +4,7 @@ Run behind a trusted reverse proxy in production (Waitress is used locally).
 Only trust proxy headers when the service is not directly internet-accessible.
 """
 import html
+import ipaddress
 import json
 import logging
 import re
@@ -55,7 +56,13 @@ def _cors(resp):
 
 
 def _client_ip():
-    # ProxyFix normalizes remote_addr when explicitly enabled above.
+    # Never trust client-supplied forwarding headers unless a trusted proxy is configured.
+    if getattr(config, "TRUST_PROXY_HEADERS", False):
+        candidate = request.headers.get("CF-Connecting-IP", "")
+        try:
+            return str(ipaddress.ip_address(candidate))
+        except ValueError:
+            pass
     return (request.remote_addr or "unknown")[:64]
 
 
