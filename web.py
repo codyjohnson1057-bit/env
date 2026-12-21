@@ -1,85 +1,84 @@
-import hashlib
-import json
-import re
-import time
-import threading
-import urllib.request
-import urllib.parse
+"""HTTP referral and click-ingestion service.
 
-from flask import Flask, request, redirect, jsonify, make_response
+Run behind a trusted reverse proxy in production (Waitress is used locally).
+Only trust proxy headers when the service is not directly internet-accessible.
+"""
+import html
+import json
+import logging
+import re
+import threading
+import time
+import urllib.parse
+import urllib.request
+from collections import defaultdict, deque
+
+from flask import Flask, jsonify, make_response, redirect, request
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 import config
 import db as dbmod
 
+log = logging.getLogger("gc.web")
 DB = dbmod.DB(config.DB_PATH)
 app = Flask(__name__)
-app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
+app.config["MAX_CONTENT_LENGTH"] = 8 * 1024
+# Enable only when requests can reach this app exclusively through one trusted proxy.
+if getattr(config, "TRUST_PROXY_HEADERS", False):
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
+
+ALLOWED_ORIGINS = set(getattr(
+    config, "ALLOWED_ORIGINS", {"https://velvetai.web.app"}
+))
+CODE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_rate_lock = threading.Lock()
+_rate_events = defaultdict(deque)
+_RATE_LIMIT = 30
+_RATE_WINDOW = 60
+_RATE_MAX_KEYS = 10000
 
 LANDING = """<!doctype html>
-<html><head><meta charset="utf-8"><title>GC</title></head>
-<body><h2>GC</h2><p>Open the bot: https://t.me/__BOT__</p></body></html>"""
-
-ALLOWED_ORIGIN = "https://velvetai.web.app"
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GC</title></head><body><main><h1>GC</h1><p>Continue to our Telegram bot.</p>
+<a href="https://t.me/__BOT__">Open Telegram bot</a></main></body></html>"""
 
 
 def _cors(resp):
-    resp.headers["Access-Control-Allow-Origin"] = ALLOWED_ORIGIN
-    resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
-    resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
-    resp.headers["Vary"] = "Origin"
+    origin = request.headers.get("Origin")
+    if origin in ALLOWED_ORIGINS:
+        resp.headers["Access-Control-Allow-Origin"] = origin
+        resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        resp.headers["Access-Control-Max-Age"] = "600"
+        resp.headers["Vary"] = "Origin"
     return resp
 
 
-@app.route("/")
-def index():
-    return LANDING.replace("__BOT__", config.BOT_USERNAME)
+def _client_ip():
+    # ProxyFix normalizes remote_addr when explicitly enabled above.
+    return (request.remote_addr or "unknown")[:64]
 
 
-def _resolve_code(code):
-    """Groups first, then users. Returns (group, profile)."""
-    g = DB.get_group_by_code(code)
-    p = DB.get_profile_by_code(code)
-    return g, p
-
-
-@app.route("/r/<code>")
-def referral(code):
-    g, p = _resolve_code(code)
-    if not g and not p:
-        return redirect("/?ref=invalid")
-
-    ip = (request.headers.get("CF-Connecting-IP")
-          or (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-          or request.remote_addr or "")
-    ua = (request.headers.get("User-Agent") or "")[:512]
-    DB.record_click(code, ip, ua)
-
-    target = f"https://t.me/{config.BOT_USERNAME}?start={code}"
-    resp = make_response(redirect(target))
-    resp.set_cookie("gc_ref", code, max_age=60 * 60 * 24 * 30,
-                    httponly=True, samesite="Lax")
-    return resp
-
-
-@app.route("/api/click", methods=["OPTIONS"])
-def click_preflight():
-    return _cors(make_response("", 204))
-
-
-_click_rate = {}
-_click_rate_lock = threading.Lock()
-
-
-def _rate_ok(ip, limit=30, window=60):
-    now = time.time()
-    with _click_rate_lock:
-        arr = [t for t in _click_rate.get(ip, []) if now - t < window]
-        if len(arr) >= limit:
-            _click_rate[ip] = arr
+def _rate_ok(key):
+    now = time.monotonic()
+    with _rate_lock:
+        if len(_rate_events) > _RATE_MAX_KEYS:
+            # Bound memory under high-cardinality traffic.
+            stale_before = now - _RATE_WINDOW
+            for old_key in list(_rate_events):
+                q = _rate_events[old_key]
+                while q and q[0] <= stale_before:
+                    q.popleft()
+                if not q:
+                    _rate_events.pop(old_key, None)
+                if len(_rate_events) <= _RATE_MAX_KEYS:
+                    break
+        q = _rate_events[key]
+        while q and now - q[0] >= _RATE_WINDOW:
+            q.popleft()
+        if len(q) >= _RATE_LIMIT:
             return False
-        arr.append(now)
-        _click_rate[ip] = arr
+        q.append(now)
         return True
 
 
@@ -103,133 +102,209 @@ _UA_BR = [
 def _parse_ua(ua):
     ua = ua or ""
     device = "tablet" if re.search(r"ipad|tablet", ua, re.I) else (
-        "mobile" if _UA_DEV.search(ua) else "desktop")
-    os_ = next((name for rx, name in _UA_OS if rx.search(ua)), "Other")
+        "mobile" if _UA_DEV.search(ua) else "desktop"
+    )
+    os_name = next((name for rx, name in _UA_OS if rx.search(ua)), "Other")
     browser = next((name for rx, name in _UA_BR if rx.search(ua)), "Other")
-    return device, os_, browser
+    return device, os_name, browser
 
 
-def _telegram_notify(chat_id, text):
-    try:
-        url = f"https://api.telegram.org/bot{config.BOT_TOKEN}/sendMessage"
-        body = urllib.parse.urlencode({
-            "chat_id": chat_id, "text": text,
-            "parse_mode": "HTML", "disable_web_page_preview": "true",
-        }).encode()
-        req = urllib.request.Request(url, data=body, method="POST")
-        with urllib.request.urlopen(req, timeout=5) as r:
-            r.read()
-        return True
-    except Exception:
+def _resolve_code(code):
+    # Groups take priority, matching the bot's referral resolution.
+    group = DB.get_group_by_code(code)
+    profile = None if group else DB.get_profile_by_code(code)
+    return group, profile
+
+
+def _telegram_notify(chat_id, message):
+    if not config.BOT_TOKEN:
+        log.error("Cannot send click notification: BOT_TOKEN is not configured")
         return False
+    url = f"https://api.telegram.org/bot{config.BOT_TOKEN}/sendMessage"
+    body = urllib.parse.urlencode({
+        "chat_id": chat_id,
+        "text": message,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": "true",
+    }).encode()
+    req = urllib.request.Request(url, data=body, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as response:
+            result = json.loads(response.read().decode("utf-8"))
+        return bool(result.get("ok"))
+    except Exception:
+        log.exception("Telegram click notification failed")
+        return False
+
+
+@app.after_request
+def security_headers(resp):
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Cache-Control", "no-store")
+    return resp
+
+
+@app.errorhandler(413)
+def too_large(_error):
+    return jsonify(ok=False, error="request too large"), 413
+
+
+@app.route("/")
+def index():
+    return LANDING.replace("__BOT__", html.escape(config.BOT_USERNAME))
+
+
+@app.route("/r/<code>")
+def referral(code):
+    if not CODE_RE.fullmatch(code):
+        return redirect("/?ref=invalid", code=302)
+    group, profile = _resolve_code(code)
+    if not group and not profile:
+        return redirect("/?ref=invalid", code=302)
+
+    ip = _client_ip()
+    ua = request.headers.get("User-Agent", "")[:512]
+    try:
+        DB.record_click(code, ip, ua)
+    except Exception:
+        log.exception("Could not record referral click")
+        # Keep referral navigation working if analytics storage is temporarily down.
+
+    target = f"https://t.me/{config.BOT_USERNAME}?start={urllib.parse.quote(code, safe='')}"
+    response = make_response(redirect(target, code=302))
+    response.set_cookie(
+        "gc_ref", code, max_age=30 * 24 * 60 * 60,
+        httponly=True, secure=request.is_secure, samesite="Lax",
+    )
+    return response
+
+
+@app.route("/api/click", methods=["OPTIONS"])
+def click_preflight():
+    origin = request.headers.get("Origin")
+    if origin not in ALLOWED_ORIGINS:
+        return make_response("", 403)
+    return _cors(make_response("", 204))
 
 
 @app.route("/api/click", methods=["POST"])
 def api_click():
-    ip = (request.headers.get("CF-Connecting-IP")
-          or (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-          or request.remote_addr or "")
-    if not _rate_ok(ip):
-        return _cors(make_response(json.dumps({"ok": False, "error": "rate limited"}),
-                                   429, mimetype="application/json"))
+    origin = request.headers.get("Origin")
+    if origin and origin not in ALLOWED_ORIGINS:
+        return jsonify(ok=False, error="origin not allowed"), 403
+    if not _rate_ok(_client_ip()):
+        return _cors(make_response(jsonify(ok=False, error="rate limited"), 429))
 
-    data = request.get_json(force=True, silent=True) or {}
-    code = str(data.get("code") or "").strip()
-    if not code or len(code) > 64:
-        return _cors(make_response(json.dumps({"ok": False, "error": "bad code"}),
-                                   400, mimetype="application/json"))
+    if not request.is_json:
+        return _cors(make_response(jsonify(ok=False, error="application/json required"), 415))
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _cors(make_response(jsonify(ok=False, error="invalid JSON object"), 400))
 
-    g, p = _resolve_code(code)
-    if not g and not p:
-        return _cors(make_response(json.dumps({"ok": False, "error": "unknown code"}),
-                                   404, mimetype="application/json"))
+    code = data.get("code")
+    if not isinstance(code, str) or not CODE_RE.fullmatch(code):
+        return _cors(make_response(jsonify(ok=False, error="invalid referral code"), 400))
+    group, profile = _resolve_code(code)
+    if not group and not profile:
+        return _cors(make_response(jsonify(ok=False, error="unknown referral code"), 404))
 
-    referrer_id = p["user_id"] if p else None
-    group_id = g["chat_id"] if g else None
-
-    dup = DB.recent_click_exists(code, ip, 60)
-    ua = request.headers.get("User-Agent") or ""
-    device, os_, browser = _parse_ua(ua)
-    country = request.headers.get("CF-IPCountry") or ""
-
-    try:
-        client_ts = int(data.get("ts")) if data.get("ts") else None
-    except Exception:
+    ip = _client_ip()
+    duplicate = DB.recent_click_exists(code, ip, 60)
+    ua = request.headers.get("User-Agent", "")[:512]
+    device, os_name, browser = _parse_ua(ua)
+    country = request.headers.get("CF-IPCountry", "")[:8]
+    client_ts = data.get("ts")
+    if not isinstance(client_ts, int) or abs(int(time.time() * 1000) - client_ts) > 7 * 24 * 60 * 60 * 1000:
         client_ts = None
 
+    def bounded_text(key, maximum):
+        value = data.get(key, "")
+        return value[:maximum] if isinstance(value, str) else ""
+
     click_id = DB.insert_click(
-        code=code, referrer_id=referrer_id, group_id=group_id, ip=ip,
-        country=country, city="", ua=ua[:512],
-        device=device, os_=os_, browser=browser,
-        tz=str(data.get("tz") or "")[:64],
-        lang=str(data.get("lang") or "")[:32],
-        screen=str(data.get("screen") or "")[:32],
-        referer=str(data.get("ref") or "")[:512],
-        url=str(data.get("url") or "")[:512],
+        code=code,
+        referrer_id=profile["user_id"] if profile else None,
+        group_id=group["chat_id"] if group else None,
+        ip=ip,
+        country=country,
+        city="",
+        ua=ua,
+        device=device,
+        os_=os_name,
+        browser=browser,
+        tz=bounded_text("tz", 64),
+        lang=bounded_text("lang", 32),
+        screen=bounded_text("screen", 32),
+        referer=bounded_text("ref", 512),
+        url=bounded_text("url", 512),
         client_ts=client_ts,
     )
 
-    # Notify the owning entity (group takes priority, else user)
+    owner_chat = None
+    notifications = {}
+    if group:
+        owner_chat = group["owner_id"]
+        notifications = DB.get_group_json(group["chat_id"], "notifications", {})
+    elif profile:
+        owner_chat = profile["user_id"]
+        notifications = DB.get_json(profile["user_id"], "notifications", {})
+
     notified = False
-    if not dup:
-        owner_chat = None
-        notif = {}
-        if g and g["owner_id"]:
-            owner_chat = g["owner_id"]
-            notif = DB.get_group_json(g["chat_id"], "notifications", {})
-        if not owner_chat and p:
-            owner_chat = p["user_id"]
-            notif = DB.get_json(p["user_id"], "notifications", {})
+    if not duplicate and owner_chat and (
+        notifications.get("clicks") or notifications.get("referrals")
+    ):
+        location = country or "unknown"
+        message = (
+            "🔔 <b>New referral-link click</b>\n"
+            f"Code: <code>{html.escape(code)}</code>\n"
+            f"Device: {html.escape(device)} / {html.escape(os_name)} / {html.escape(browser)}\n"
+            f"Country: {html.escape(location)}"
+        )
+        notified = _telegram_notify(owner_chat, message)
+        if notified:
+            DB.mark_click_notified(click_id)
 
-        if owner_chat and (notif.get("clicks") or notif.get("referrals")):
-            text = (
-                f"🔔 <b>New click</b>\n"
-                f"Code: <code>{code}</code>\n"
-                f"Device: {device} / {os_} / {browser}\n"
-                f"Country: {country or 'unknown'}"
-            )
-            if _telegram_notify(owner_chat, text):
-                DB.mark_click_notified(click_id)
-                notified = True
+    if profile:
+        DB.update_stats(profile["user_id"], clicks=1)
+    elif group:
+        DB.update_group_stats(group["chat_id"], clicks=1)
 
-    if referrer_id:
-        DB.update_stats(referrer_id, clicks=1)
-    if group_id:
-        DB.update_group_stats(group_id, clicks=1)
-
-    return _cors(make_response(
-        json.dumps({"ok": True, "click_id": click_id, "notified": notified}),
-        200, mimetype="application/json",
-    ))
+    return _cors(make_response(jsonify(
+        ok=True, click_id=click_id, notified=notified, duplicate=duplicate
+    ), 200))
 
 
 @app.route("/api/stats/<code>")
 def api_stats(code):
-    g, p = _resolve_code(code)
-    if not g and not p:
-        return jsonify({"ok": False, "error": "unknown code"}), 404
-    return jsonify({
-        "ok": True,
-        "code": code,
-        "type": "group" if g else "user",
-        "user_id": p["user_id"] if p else None,
-        "group_id": g["chat_id"] if g else None,
-        "clicks": DB.count_clicks(code),
-    })
+    if not CODE_RE.fullmatch(code):
+        return jsonify(ok=False, error="invalid referral code"), 400
+    group, profile = _resolve_code(code)
+    if not group and not profile:
+        return jsonify(ok=False, error="unknown referral code"), 404
+    return jsonify(
+        ok=True,
+        code=code,
+        type="group" if group else "user",
+        clicks=DB.count_clicks(code),
+    )
 
 
 @app.route("/health")
 def health():
-    return jsonify({"ok": True, "ts": int(time.time())})
+    try:
+        DB._row("SELECT 1")
+    except Exception:
+        log.exception("Database health check failed")
+        return jsonify(ok=False, database="unavailable"), 503
+    return jsonify(ok=True, ts=int(time.time()), database="ok")
 
 
 def run_web(host=None, port=None):
-    app.run(
-        host=host or config.WEB_HOST,
-        port=port or config.WEB_PORT,
-        threaded=True,
-        use_reloader=False,
-    )
+    # Waitress is a production-capable WSGI server on Windows and Linux.
+    from waitress import serve
+    serve(app, host=host or config.WEB_HOST, port=port or config.WEB_PORT)
 
 
 if __name__ == "__main__":
