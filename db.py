@@ -1,5 +1,5 @@
 import json
-import random
+import secrets
 import sqlite3
 import string
 import threading
@@ -130,10 +130,12 @@ _MIGRATIONS = [
 class DB:
     def __init__(self, path: str):
         self.path = path
-        self.conn = sqlite3.connect(path, check_same_thread=False)
+        self.conn = sqlite3.connect(path, timeout=30, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.lock = threading.RLock()
         with self.lock:
+            self.conn.execute("PRAGMA busy_timeout=30000")
+            self.conn.execute("PRAGMA synchronous=NORMAL")
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.execute("PRAGMA foreign_keys=ON")
             self.conn.executescript(SCHEMA)
@@ -156,7 +158,7 @@ class DB:
     @staticmethod
     def gen_code(n: int = 8) -> str:
         alphabet = string.ascii_lowercase + string.digits
-        return "".join(random.choice(alphabet) for _ in range(n))
+        return "".join(secrets.choice(alphabet) for _ in range(n))
 
     def _row(self, sql, args=()):
         with self.lock:

@@ -1544,7 +1544,7 @@ def run_bot():
         )
     app = build_app()
     log.info("Bot starting (polling)")
-    app.run_polling(drop_pending_updates=True)
+    app.run_polling(drop_pending_updates=True, bootstrap_retries=-1)
 
 
 if __name__ == "__main__":
