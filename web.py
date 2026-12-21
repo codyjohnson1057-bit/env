@@ -223,6 +223,8 @@ def api_click():
         value = data.get(key, "")
         return value[:maximum] if isinstance(value, str) else ""
 
+    # Keep the legacy referral_clicks counter in sync with detailed click_events.
+    DB.record_click(code, ip, ua)
     click_id = DB.insert_click(
         code=code,
         referrer_id=profile["user_id"] if profile else None,
